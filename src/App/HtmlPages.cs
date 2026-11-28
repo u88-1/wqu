@@ -145,7 +145,7 @@ btn.addEventListener('click',async()=>{
 });";
 
     // The two tabs of a book-style result (static page): the exact transcript first, the written text second.
-    const TabsScript = @"
+    const string TabsScript = @"
 (function(){var e=document.getElementById('exact'),c=document.getElementById('content'),te=document.getElementById('tab-exact'),tb=document.getElementById('tab-book'),w='book';
 function set(x){w=x;e.style.display=x==='exact'?'block':'none';c.style.display=x==='exact'?'none':'block';te.className=x==='exact'?'on':'';tb.className=x==='exact'?'':'on'}
 te.addEventListener('click',function(){set('exact')});tb.addEventListener('click',function(){set('book')});

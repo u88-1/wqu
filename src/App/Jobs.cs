@@ -631,10 +631,10 @@ public static class Jobs
 
     static async Task<JobResult> SummarizeAsync(string file, string ext, string name, IModelClient client, Action<string> status, CancellationToken ct, JobOptions o, Func<OutputSelection> getOutputSelection)
     {
-        var parts = new JsonArray();
+        var fileParts = new JsonArray();   // the PDF itself (inline or uploaded); empty for text files
+        string? text = null;
         UploadedFile? up = null;
         string? note = null;
-        OutputSelection? selection = null;
         try
         {
             if (ext == ".pdf")
@@ -644,7 +644,7 @@ public static class Jobs
                 if (len <= InlinePdfLimit)
                 {
                     status("קורא את המסמך...");
-                    parts.Add(new JsonObject { ["inlineData"] = new JsonObject { ["mimeType"] = "application/pdf", ["data"] = Convert.ToBase64String(await File.ReadAllBytesAsync(file, ct).ConfigureAwait(false)) } });
+                    fileParts.Add(new JsonObject { ["inlineData"] = new JsonObject { ["mimeType"] = "application/pdf", ["data"] = Convert.ToBase64String(await File.ReadAllBytesAsync(file, ct).ConfigureAwait(false)) } });
                 }
                 else
                 {
@@ -652,43 +652,61 @@ public static class Jobs
                         throw new AppException(ErrKind.Unsupported, "קובץ PDF גדול מ-12MB נתמך רק עם Gemini. בחר ב-Gemini כמנוע העריכה והסיכום, או חלק את הקובץ.");
                     status("מעלה את המסמך ל-Gemini...");
                     up = await gemini.UploadAsync(file, "application/pdf", ct).ConfigureAwait(false);
-                    parts.Add(new JsonObject { ["fileData"] = new JsonObject { ["mimeType"] = up.MimeType, ["fileUri"] = up.Uri } });
+                    fileParts.Add(new JsonObject { ["fileData"] = new JsonObject { ["mimeType"] = up.MimeType, ["fileUri"] = up.Uri } });
                 }
             }
             else
             {
                 status("קורא את המסמך...");
-                var text = ext == ".docx" ? ReadDocx(file) : ReadText(file);
+                text = ext == ".docx" ? ReadDocx(file) : ReadText(file);
                 if (string.IsNullOrWhiteSpace(text)) throw new AppException(ErrKind.FileProblem, "לא נמצא טקסט במסמך");
-                selection = getOutputSelection();
-                var prompt = SummaryPrompt(selection, o.SummaryDetail);
                 if (text.Length > MaxChars)
                 {
                     text = text[..MaxChars];
                     note = "המסמך ארוך מאוד, ולכן הסיכום מבוסס על החלק הראשון שלו בלבד (כ-3 מיליון תווים).";
                 }
+            }
+
+            // What to produce depends on the selection (summary, brief, book style...). Written once, used for every selection.
+            async Task<JobResult> ProduceAsync(OutputSelection selection)
+            {
+                var prompt = SummaryPrompt(selection, o.SummaryDetail);
                 if (selection.Mode == OutputMode.DocumentBookStyle)
                 {
+                    if (text == null) return await BookStyleFromPdfAsync(name, fileParts, client, status, ct).ConfigureAwait(false);
                     var (bookText, bookWarnings) = await BookStyleTextAsync(text, GenerateForBook(client), status, ct).ConfigureAwait(false);
                     if (note != null) bookWarnings.Insert(0, note);
                     return BookResult(JobKind.Summarize, name, bookText, bookWarnings);
                 }
-                if (text.Length > StageChars)
+                if (text != null && text.Length > StageChars)
                 {
                     var staged = await SummarizeStagedAsync(text, prompt, client, status, ct).ConfigureAwait(false);
                     var stagedNote = "המסמך ארוך, ולכן סוכם בשלבים: כל חלק סוכם בנפרד ואז אוחדו הסיכומים." + (note == null ? "" : " " + note);
                     return new JobResult(JobKind.Summarize, name, HtmlPages.SummaryBody(staged), staged.ToPlainText(name), stagedNote, IsSummary: true);
                 }
-                parts.Add(new JsonObject { ["text"] = "המסמך:\n\n" + text });
+                var parts = new JsonArray(fileParts.Select(x => x?.DeepClone()).ToArray());
+                if (text != null) parts.Add(new JsonObject { ["text"] = "המסמך:\n\n" + text });
+                parts.Insert(0, new JsonObject { ["text"] = prompt });
+                status("מסכם...");
+                var data = await RunSummaryAsync(parts, client, ct).ConfigureAwait(false);
+                return new JobResult(JobKind.Summarize, name, HtmlPages.SummaryBody(data), data.ToPlainText(name), note, IsSummary: true);
             }
 
-            selection ??= getOutputSelection();
-            if (selection.Mode == OutputMode.DocumentBookStyle)
-                return await BookStyleFromPdfAsync(name, parts, client, status, ct).ConfigureAwait(false);
-            parts.Insert(0, new JsonObject { ["text"] = SummaryPrompt(selection, o.SummaryDetail) });
-            status("מסכם...");
-            var data = await RunSummaryAsync(parts, client, ct).ConfigureAwait(false);
-            return new JobResult(JobKind.Summarize, name, HtmlPages.SummaryBody(data), data.ToPlainText(name), note, IsSummary: true);
+            var chosen = getOutputSelection();
+            var result = await ProduceAsync(chosen).ConfigureAwait(false);
+
+            // The list stays open while the work goes on. If the choice was changed in the meantime, produce what is selected now.
+            for (int i = 0; i < 3; i++)
+            {
+                var now = getOutputSelection();
+                if (now == chosen) break;
+                if (now.Mode == OutputMode.DocumentCustomQuestion && string.IsNullOrWhiteSpace(now.CustomInstruction)) break; // still typing the question
+                ct.ThrowIfCancellationRequested();
+                status("הבחירה שונתה בזמן העיבוד. מפיק לפי הבחירה החדשה...");
+                chosen = now;
+                result = await ProduceAsync(chosen).ConfigureAwait(false);
+            }
+            return result;
         }
         finally
         {

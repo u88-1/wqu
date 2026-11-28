@@ -244,6 +244,33 @@ public sealed class WaitForm : Form
         _update.Visible = true;
     }
 
+    /// <summary>
+    /// Documents are processed in seconds, so the choice in the list must be made before the work starts. Waits until the person
+    /// has not touched the list (or the question box) for <paramref name="quiet"/>; every change starts the wait again.
+    /// </summary>
+    public async Task WaitForSelectionSettledAsync(TimeSpan quiet, Action<int> secondsLeft, CancellationToken ct)
+    {
+        var last = DateTime.UtcNow;
+        void Touched(object? sender, EventArgs e) => last = DateTime.UtcNow;
+        _output.SelectedIndexChanged += Touched;
+        _customInstruction.TextChanged += Touched;
+        try
+        {
+            while (true)
+            {
+                var left = quiet - (DateTime.UtcNow - last);
+                if (left <= TimeSpan.Zero) break;
+                secondsLeft((int)Math.Ceiling(left.TotalSeconds));
+                await Task.Delay(200, ct);
+            }
+        }
+        finally
+        {
+            _output.SelectedIndexChanged -= Touched;
+            _customInstruction.TextChanged -= Touched;
+        }
+    }
+
     public void SetStatus(string text)
     {
         if (IsDisposed) return;

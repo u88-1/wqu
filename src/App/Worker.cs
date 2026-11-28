@@ -57,6 +57,12 @@ public static class Worker
                     if (upd != null) form.ShowUpdate($"יצאה גרסה חדשה ({upd.Tag}). לחץ כדי לפתוח את דף ההורדה.", upd.Url);
                 });
 
+                // Documents take seconds: give the person a moment to choose what to produce (book style, brief, ...) before the work starts.
+                // Every change in the list starts the wait again. Recordings do not need this: the choice is read after the transcription.
+                if (kind == JobKind.Summarize)
+                    await form.WaitForSelectionSettledAsync(TimeSpan.FromSeconds(5),
+                        n => form.SetStatus($"אפשר לבחור למעלה מה להפיק. העיבוד מתחיל בעוד {n} שניות..."), cts.Token);
+
                 // At most N files at the same time across all windows; the rest wait here.
                 using var slot = await JobSlot.AcquireAsync(cfg.MaxConcurrentJobs, status, cts.Token);
                 stopwatch.Restart();

@@ -36,7 +36,7 @@ public sealed record JobOptions(bool Timestamps = true, int Parallel = 1, int Ch
         new(c.Timestamps, Math.Clamp(c.ParallelChunks, 1, 4), Math.Clamp(c.ChunkSeconds, 60, 300), c.SummaryDetail);
 }
 
-public sealed record JobResult(JobKind Kind, string FileName, string BodyHtml, string PlainText, string? Note, TimeSpan? ProcessingTime = null, string? Title = null, bool IsSummary = false, string? SupplementaryText = null, string? MarkdownText = null);
+public sealed record JobResult(JobKind Kind, string FileName, string BodyHtml, string PlainText, string? Note, TimeSpan? ProcessingTime = null, string? Title = null, bool IsSummary = false, string? SupplementaryText = null, string? MarkdownText = null, string? ExactBodyHtml = null, string? ExactPlainText = null, EditStyle? StyleUsed = null);
 
 public static class Jobs
 {
@@ -696,7 +696,7 @@ public static class Jobs
         }
     }
 
-    public static async Task<JobResult> FormatTranscriptAsync(string fileName, string transcript, OutputSelection selection, IModelClient client, Action<string> status, CancellationToken ct, JobOptions options)
+    public static async Task<JobResult> FormatTranscriptAsync(string fileName, string transcript, OutputSelection selection, IModelClient client, Action<string> status, CancellationToken ct, JobOptions options, EditStyle style = EditStyle.Auto)
     {
         if (selection.Mode == OutputMode.TranscriptExact)
             return new JobResult(JobKind.Transcribe, fileName, HtmlPages.TranscriptBody(transcript), transcript, null);
@@ -710,8 +710,16 @@ public static class Jobs
 
         if (selection.Mode == OutputMode.TranscriptBookStyle)
         {
-            var (bookText, warnings) = await BookStyleTextAsync(transcript, GenerateForBook(client), status, ct).ConfigureAwait(false);
-            return BookResult(JobKind.Transcribe, fileName, bookText, warnings);
+            // The exact transcript stays untouched (first tab); the edit is a separate request on top of it.
+            var resolved = BookStyle.Resolve(style, BookStyle.Prepare(transcript));
+            var (bookText, warnings) = await BookStyleTextAsync(transcript, GenerateForBook(client), status, ct,
+                resolved, t => options.Live?.EditProgress(t)).ConfigureAwait(false);
+            return BookResult(JobKind.Transcribe, fileName, bookText, warnings) with
+            {
+                ExactBodyHtml = HtmlPages.TranscriptBody(transcript),
+                ExactPlainText = transcript,
+                StyleUsed = resolved,
+            };
         }
 
         var data = await SummarizeTranscriptAsync(transcript, selection, options, client, status, ct).ConfigureAwait(false);
@@ -782,11 +790,12 @@ public static class Jobs
     static JsonObject BookConfig() => new() { ["maxOutputTokens"] = MaxTranscriptTokens };
 
     /// <summary>Edits spoken-style text into book style, piece by piece. Returns the text and warnings for the result note.</summary>
-    internal static async Task<(string Text, List<string> Warnings)> BookStyleTextAsync(string source, Generate generate, Action<string> status, CancellationToken ct)
+    internal static async Task<(string Text, List<string> Warnings)> BookStyleTextAsync(string source, Generate generate, Action<string> status, CancellationToken ct, EditStyle style = EditStyle.Auto, Action<string>? progress = null)
     {
         var prepared = BookStyle.Prepare(source);
         if (string.IsNullOrWhiteSpace(prepared)) throw new AppException(ErrKind.FileProblem, "לא נמצא טקסט לעריכה");
         var pieces = SplitText(prepared, BookStyle.PieceChars);
+        style = BookStyle.Resolve(style, prepared);
         var warnings = new List<string>();
         var outputs = new List<string>();
         var tail = "";
@@ -794,14 +803,16 @@ public static class Jobs
         {
             ct.ThrowIfCancellationRequested();
             status(pieces.Count == 1 ? "מסגנן את הטקסט לספר..." : $"מסגנן חלק {i + 1} מתוך {pieces.Count} לספר...");
-            var edited = await BookPieceAsync(pieces[i], i + 1, pieces.Count, tail, generate, warnings, ct, depth: 0).ConfigureAwait(false);
+            var edited = await BookPieceAsync(pieces[i], i + 1, pieces.Count, tail, generate, warnings, ct, depth: 0, style).ConfigureAwait(false);
             outputs.Add(edited);
+            // Long recordings: what is edited so far is shown while the next piece is still being edited.
+            try { progress?.Invoke(string.Join("\n\n", outputs.Where(x => x.Length > 0))); } catch (Exception e) { Log.Write("edit progress failed: " + e.Message); }
             tail = BookStyle.Tail(edited);
         }
         return (string.Join("\n\n", outputs.Where(x => x.Length > 0)), warnings);
     }
 
-    static async Task<string> BookPieceAsync(string piece, int part, int totalParts, string tail, Generate generate, List<string> warnings, CancellationToken ct, int depth)
+    static async Task<string> BookPieceAsync(string piece, int part, int totalParts, string tail, Generate generate, List<string> warnings, CancellationToken ct, int depth, EditStyle style = EditStyle.Auto)
     {
         string last = "";
         for (int attempt = 0; attempt < 2; attempt++)
@@ -809,7 +820,7 @@ public static class Jobs
             ct.ThrowIfCancellationRequested();
             var parts = new JsonArray
             {
-                new JsonObject { ["text"] = BookStyle.BuildPrompt(part, totalParts, tail) },
+                new JsonObject { ["text"] = BookStyle.BuildPrompt(part, totalParts, tail, style) },
                 new JsonObject { ["text"] = "הטקסט לעריכה:\n\n" + piece },
             };
             var res = await generate(parts, BookConfig(), ct).ConfigureAwait(false);
@@ -824,7 +835,7 @@ public static class Jobs
                     var ctx = tail;
                     foreach (var h in halves)
                     {
-                        var r = await BookPieceAsync(h, part, totalParts, ctx, generate, warnings, ct, depth + 1).ConfigureAwait(false);
+                        var r = await BookPieceAsync(h, part, totalParts, ctx, generate, warnings, ct, depth + 1, style).ConfigureAwait(false);
                         results.Add(r);
                         ctx = BookStyle.Tail(r);
                     }

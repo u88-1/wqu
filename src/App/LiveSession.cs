@@ -43,5 +43,8 @@ public sealed class LiveSession : IDisposable
     /// <summary>After the final state: did a page open in the browser pick it up? If not, the caller opens the saved file itself.</summary>
     public bool ResultSeenInBrowser(TimeSpan wait) => _server.WaitForAck(wait);
 
+    /// <summary>The page polled in the last few seconds: someone still looks at it.</summary>
+    public bool TabAlive => _server.TabAlive;
+
     public void Dispose() => _server.Dispose();
 }

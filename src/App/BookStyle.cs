@@ -7,6 +7,9 @@ namespace GeminiMenu;
 /// "Book style": turns spoken-language text (a transcript, or any rough document) into written text fit for print.
 /// Pure logic (no UI, no network) so it can be unit tested.
 /// </summary>
+/// <summary>How the edited text is laid out: Auto picks by the number of speakers, the other two are the manual choices.</summary>
+public enum EditStyle { Auto, Prose, Dialogue }
+
 public static class BookStyle
 {
     /// <summary>Pieces are edited one at a time; small enough that the edited output fits in one response.</summary>
@@ -78,9 +81,47 @@ public static class BookStyle
         "- הסר חותמות זמן. תוויות דוברים (\"דובר 1:\"): הסר אם יש דובר אחד, והשאר בתחילת כל תור דיבור אם יש כמה.\n" +
         "- החזר טקסט נקי בלבד, בלי הקדמה, הסברים או הערות, ובלי רשימת סימונים בסוף (היא נוספת אוטומטית).";
 
-    public static string BuildPrompt(int part, int totalParts, string previousTail)
+
+    static readonly Regex SpeakerLabel = new(@"^\s*(?:\[\d{1,3}:\d{2}(?::\d{2})?\]\s*)?(?:דובר|Speaker)\s*(\d+)\s*:", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Multiline);
+
+    /// <summary>Number of different speaker labels ("דובר 1:", "דובר 2:") in the text.</summary>
+    public static int CountSpeakers(string? text)
+    {
+        var ids = new HashSet<string>();
+        foreach (Match m in SpeakerLabel.Matches(text ?? "")) ids.Add(m.Groups[1].Value);
+        return ids.Count;
+    }
+
+    /// <summary>Auto: continuous prose for one speaker, speaker division kept for a conversation. A manual choice is kept as is.</summary>
+    public static EditStyle Resolve(EditStyle style, string? source) =>
+        style != EditStyle.Auto ? style : CountSpeakers(source) >= 2 ? EditStyle.Dialogue : EditStyle.Prose;
+
+    public static EditStyle ParseStyle(string? value) => (value ?? "").Trim().ToLowerInvariant() switch
+    {
+        "prose" => EditStyle.Prose,
+        "dialogue" => EditStyle.Dialogue,
+        _ => EditStyle.Auto,
+    };
+
+    public static string StyleName(EditStyle style) => style switch
+    {
+        EditStyle.Prose => "פרוזה רציפה",
+        EditStyle.Dialogue => "חלוקה לדוברים",
+        _ => "אוטומטי",
+    };
+
+    const string ProseRule =
+        "\n\nסגנון הפלט (נבחר, וגובר על כל הנחיה אחרת בעניין תוויות דוברים): פרוזה רציפה, כמו בספר. הסר את כל תוויות הדוברים (\"דובר 1:\") וכתוב טקסט אחד זורם בפסקאות.";
+
+    const string DialogueRule =
+        "\n\nסגנון הפלט (נבחר, וגובר על כל הנחיה אחרת בעניין תוויות דוברים): שמור על החלוקה לדוברים. השאר את התווית (\"דובר 1:\") בתחילת כל תור דיבור, והפרד בין תורות בשורה ריקה. ערוך כל תור לשפה כתובה, אך אל תמזג דברי דוברים שונים.";
+
+    public static string BuildPrompt(int part, int totalParts, string previousTail, EditStyle style = EditStyle.Auto)
     {
         var sb = new StringBuilder(string.IsNullOrWhiteSpace(CustomPrompt) ? Rules : CustomPrompt.Trim() + TechnicalRules);
+        // Auto adds nothing here: the caller resolves it from the text first (see Jobs.BookStyleTextAsync).
+        if (style == EditStyle.Prose) sb.Append(ProseRule);
+        else if (style == EditStyle.Dialogue) sb.Append(DialogueRule);
         if (totalParts > 1)
         {
             sb.Append($"\n\nהטקסט שלהלן הוא חלק {part} מתוך {totalParts} של טקסט אחד ארוך. ערוך רק את החלק הזה, ");

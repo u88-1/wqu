@@ -9,7 +9,7 @@ namespace GeminiMenu;
 /// <summary>
 /// A tiny HTTP server for the live page, on 127.0.0.1 only. It is a plain TcpListener on purpose: no URL reservation,
 /// no administrator rights, nothing for the firewall to ask about. Random port, random token in the address, a Host
-/// check against DNS rebinding, GET only. It serves the page, a polled state, and an acknowledgement of the final state.
+/// check against DNS rebinding, GET only. It serves the page, a polled state, an acknowledgement of the final state, and the "create again" request of the book-style tab.
 /// </summary>
 public sealed class LiveServer : IDisposable
 {
@@ -143,6 +143,11 @@ public sealed class LiveServer : IDisposable
                     pending = s.Pending,
                     note = s.Note,
                     saved = s.Saved,
+                    exactHtml = s.ExactHtml,
+                    exactPlain = s.ExactPlain,
+                    canRegen = s.CanRegen,
+                    style = s.Style,
+                    styleLabel = s.StyleLabel,
                 });
                 await RespondAsync(stream, 200, "application/json; charset=utf-8", json, timeout.Token).ConfigureAwait(false);
                 break;
@@ -154,6 +159,15 @@ public sealed class LiveServer : IDisposable
                 await RespondAsync(stream, 204, "text/plain", "", timeout.Token).ConfigureAwait(false);
                 break;
 
+            case "regen":
+            {
+                MarkPoll();
+                var style = BookStyle.ParseStyle(QueryValue(query, "style"));
+                bool ok = _live.RequestRegen(style);
+                await RespondAsync(stream, ok ? 204 : 409, "text/plain", ok ? "" : "not available", timeout.Token).ConfigureAwait(false);
+                break;
+            }
+
             default:
                 await RespondAsync(stream, 404, "text/plain", "not found", timeout.Token).ConfigureAwait(false);
                 break;
@@ -164,6 +178,16 @@ public sealed class LiveServer : IDisposable
     {
         Interlocked.Exchange(ref _lastPollTicks, DateTime.UtcNow.Ticks);
         _everPolled = true;
+    }
+
+    static string? QueryValue(string query, string name)
+    {
+        foreach (var pair in query.Split('&'))
+        {
+            var kv = pair.Split('=', 2);
+            if (kv.Length == 2 && kv[0] == name) return Uri.UnescapeDataString(kv[1]);
+        }
+        return null;
     }
 
     static long ParseLong(string query, string name, long fallback)
@@ -178,7 +202,7 @@ public sealed class LiveServer : IDisposable
 
     static async Task RespondAsync(NetworkStream stream, int status, string contentType, string body, CancellationToken ct)
     {
-        var reason = status switch { 200 => "OK", 204 => "No Content", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 405 => "Method Not Allowed", _ => "Error" };
+        var reason = status switch { 200 => "OK", 204 => "No Content", 400 => "Bad Request", 403 => "Forbidden", 404 => "Not Found", 409 => "Conflict", 405 => "Method Not Allowed", _ => "Error" };
         var payload = status == 204 ? Array.Empty<byte>() : Encoding.UTF8.GetBytes(body);
         var headers = new StringBuilder()
             .Append($"HTTP/1.1 {status} {reason}\r\n")

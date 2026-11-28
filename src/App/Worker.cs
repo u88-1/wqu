@@ -123,11 +123,14 @@ public static class Worker
                 var geminiOrNull = string.IsNullOrWhiteSpace(cfg.ApiKey) ? null : gemini;
                 var result = await Task.Run(() => Jobs.RunAsync(kind, file, geminiOrNull, status, cts.Token, options, ReadOutputSelection, textClient, audio));
                 var srtSource = result;
+                string? bookSource = null;
+                OutputSelection? bookSelection = null;
                 var suffix = kind == JobKind.Transcribe ? "תמלול" : "סיכום";
                 if (kind == JobKind.Transcribe)
                 {
                     var transcriptSelection = ReadOutputSelection();
                     var transcript = result.PlainText;
+                    bookSelection = transcriptSelection;
                     if (form.SelectedFormat != ResultFormat.Srt && !form.IncludeTimestamps)
                         transcript = Jobs.StripTimestamps(transcript);
                     if (transcriptSelection.Mode == OutputMode.TranscriptSummaryOnly)
@@ -143,6 +146,7 @@ public static class Worker
                     else if (transcriptSelection.Mode == OutputMode.TranscriptBookStyle)
                     {
                         suffix = "בסגנון ספר";
+                        bookSource = transcript;
                     }
                     else if (transcriptSelection.Mode == OutputMode.TranscriptAndSummary)
                     {
@@ -158,7 +162,8 @@ public static class Worker
                         HtmlPages.SaveText(file, "תמלול מלא", transcript);
                         throw new AppException(ErrKind.NoKey, "לא הוגדר מפתח API למנוע העריכה והסיכום שנבחר. התמלול המלא נשמר בקובץ נפרד.");
                     }
-                    if (transcriptSelection.Mode != OutputMode.TranscriptExact) live?.View.Processing("מעבד את התמלול (עריכה או סיכום)...");
+                    if (bookSource != null) live?.View.BeginEditing(transcript);   // the exact transcript becomes the first tab
+                    else if (transcriptSelection.Mode != OutputMode.TranscriptExact) live?.View.Processing("מעבד את התמלול (עריכה או סיכום)...");
                     result = await Jobs.FormatTranscriptAsync(Path.GetFileName(file), transcript, transcriptSelection, textClient ?? geminiOrNull!, status, cts.Token, options);
                 }
                 else if (ReadOutputSelection().Mode == OutputMode.DocumentBookStyle)
@@ -167,17 +172,59 @@ public static class Worker
                 }
                 result = result with { ProcessingTime = stopwatch.Elapsed };
                 var html = HtmlPages.ResultPage(result);
-                outPath = form.SelectedFormat switch
+                string SaveResult(JobResult res, string resHtml) => form.SelectedFormat switch
                 {
-                    ResultFormat.Text => HtmlPages.SaveText(file, suffix, result.PlainText),
-                    ResultFormat.Both => SaveBoth(file, suffix, html, result.PlainText),
-                    ResultFormat.Srt => SaveSrt(file, suffix, html, srtSource, result.SupplementaryText),
-                    ResultFormat.Docx => HtmlPages.SaveDocx(file, suffix, result),
-                    _ => HtmlPages.Save(file, suffix, html),
+                    ResultFormat.Text => HtmlPages.SaveText(file, suffix, res.PlainText),
+                    ResultFormat.Both => SaveBoth(file, suffix, resHtml, res.PlainText),
+                    ResultFormat.Srt => SaveSrt(file, suffix, resHtml, srtSource, res.SupplementaryText),
+                    ResultFormat.Docx => HtmlPages.SaveDocx(file, suffix, res),
+                    _ => HtmlPages.Save(file, suffix, resHtml),
                 };
-                live?.View.Complete(result.Title ?? (kind == JobKind.Transcribe ? "תמלול הקלטה" : "סיכום מסמך"), result.BodyHtml, result.PlainText, result.Note, outPath);
+                outPath = SaveResult(result, html);
+                bool canRegen = bookSource != null && live != null;
+                live?.View.Complete(result.Title ?? (kind == JobKind.Transcribe ? "תמלול הקלטה" : "סיכום מסמך"), result.BodyHtml, result.PlainText, result.Note, outPath,
+                    result.ExactPlainText, canRegen, result.StyleUsed);
                 partial?.Delete();
                 succeeded = true;
+
+                // Book style: the page stays connected so the text can be created again (another style, or just another try).
+                // This waits only while the page is open; everything else is already saved.
+                if (canRegen && live != null && bookSource != null && live.ResultSeenInBrowser(TimeSpan.FromSeconds(4)))
+                {
+                    slot.Dispose();   // waiting for the reader must not block other files (disposing again at the end is harmless)
+                    form.Hide();
+                    var idleSince = DateTime.UtcNow;
+                    while (!cts.IsCancellationRequested)
+                    {
+                        EditStyle? req = null;
+                        try { req = await live.View.WaitRegenAsync(TimeSpan.FromSeconds(1), cts.Token); }
+                        catch (OperationCanceledException) { break; }
+                        if (req == null)
+                        {
+                            if (live.TabAlive) idleSince = DateTime.UtcNow;
+                            else if (DateTime.UtcNow - idleSince > TimeSpan.FromSeconds(30)) break;
+                            continue;
+                        }
+                        idleSince = DateTime.UtcNow;
+                        try
+                        {
+                            using var again = await JobSlot.AcquireAsync(cfg.MaxConcurrentJobs, status, cts.Token);
+                            stopwatch.Restart();
+                            var next = await Jobs.FormatTranscriptAsync(Path.GetFileName(file), bookSource, bookSelection!, textClient ?? geminiOrNull!, status, cts.Token, options, req.Value);
+                            next = next with { ProcessingTime = stopwatch.Elapsed };
+                            var nextPath = SaveResult(next, HtmlPages.ResultPage(next));
+                            outPath = nextPath;
+                            live.View.Complete(next.Title ?? "טקסט בסגנון ספר", next.BodyHtml, next.PlainText, next.Note, nextPath,
+                                next.ExactPlainText, true, next.StyleUsed);
+                        }
+                        catch (OperationCanceledException) when (cts.IsCancellationRequested) { break; }
+                        catch (Exception ex)
+                        {
+                            Log.Write("regenerate failed: " + ex);
+                            live.View.RegenFailed(ex is AppException ? ex.Message : "היצירה מחדש נכשלה. הנוסח הקודם נשמר.");
+                        }
+                    }
+                }
             }
             catch (OperationCanceledException) when (cts.IsCancellationRequested)
             {

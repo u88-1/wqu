@@ -122,19 +122,36 @@ details{margin-top:1rem;color:var(--muted);font-size:.85rem}
 pre{white-space:pre-wrap;direction:ltr;text-align:left;background:rgba(0,0,0,.06);padding:10px;border-radius:8px;overflow:auto}
 code{direction:ltr;unicode-bidi:embed;background:rgba(0,0,0,.07);padding:1px 6px;border-radius:5px;font-size:.9em}
 a{color:var(--accent)}
-@media print{button#copy,footer{display:none}body{background:#fff}.card{box-shadow:none}}";
+.tabs{display:flex;gap:6px;margin:0 0 10px}
+.tabs button,.regen button{background:var(--card);color:var(--text);border:1px solid var(--line);border-radius:10px;padding:8px 18px;font-size:.95rem;font-family:inherit;cursor:pointer}
+.tabs button.on{background:var(--accent);color:#fff;border-color:var(--accent);font-weight:600}
+.regen{display:none;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 10px;font-size:.95rem}
+.regen select{font-family:inherit;font-size:.95rem;padding:6px 8px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--text)}
+.regen button:disabled,.regen select:disabled{opacity:.5;cursor:default}
+.book{font-family:'Frank Ruhl Libre','David Libre','David','Times New Roman',serif;font-size:1.2rem;line-height:1.95;text-align:justify;text-justify:inter-word;hyphens:manual}
+.book p{margin:0 0 1em}
+.book h2,.book h3{text-align:right;font-family:inherit}
+@media print{button#copy,.tabs,.regen,footer{display:none}body{background:#fff}.card{box-shadow:none}}";
 
     const string CopyScript = @"
 const btn=document.getElementById('copy');
+const cur=function(){return typeof TABPLAIN==='function'?TABPLAIN():PLAIN};
 function fallback(t){const a=document.createElement('textarea');a.value=t;a.style.position='fixed';a.style.opacity='0';document.body.appendChild(a);a.select();let ok=false;try{ok=document.execCommand('copy')}catch(e){}a.remove();return ok}
 btn.addEventListener('click',async()=>{
   let ok=false;
-  try{await navigator.clipboard.writeText(PLAIN);ok=true}catch(e){ok=fallback(PLAIN)}
+  try{await navigator.clipboard.writeText(cur());ok=true}catch(e){ok=fallback(cur())}
   const old=btn.textContent;btn.textContent=ok?'הועתק ✓':'ההעתקה נכשלה';btn.classList.toggle('done',ok);
   setTimeout(()=>{btn.textContent=old;btn.classList.remove('done')},2000);
 });";
 
-    static string Shell(string title, string meta, string bodyHtml, string? plain, string? noteHtml, string cardClass = "", bool isSummary = false)
+    // The two tabs of a book-style result (static page): the exact transcript first, the written text second.
+    const TabsScript = @"
+(function(){var e=document.getElementById('exact'),c=document.getElementById('content'),te=document.getElementById('tab-exact'),tb=document.getElementById('tab-book'),w='book';
+function set(x){w=x;e.style.display=x==='exact'?'block':'none';c.style.display=x==='exact'?'none':'block';te.className=x==='exact'?'on':'';tb.className=x==='exact'?'':'on'}
+te.addEventListener('click',function(){set('exact')});tb.addEventListener('click',function(){set('book')});
+window.TABPLAIN=function(){return w==='exact'?EXACT:PLAIN};set('book');})();";
+
+    static string Shell(string title, string meta, string bodyHtml, string? plain, string? noteHtml, string cardClass = "", bool isSummary = false, string? exactHtml = null, string? exactPlain = null)
     {
         var sb = new StringBuilder();
         sb.AppendLine("<!DOCTYPE html>");
@@ -144,13 +161,20 @@ btn.addEventListener('click',async()=>{
         if (plain != null) sb.AppendLine("<button id=\"copy\" type=\"button\">העתק הכל</button>");
         sb.AppendLine("</header>");
         if (noteHtml != null) sb.AppendLine("<div class=\"note\">" + noteHtml + "</div>");
+        bool tabbed = exactHtml != null && plain != null;
+        if (tabbed)
+        {
+            sb.AppendLine("<div class=\"tabs\" id=\"tabs\"><button type=\"button\" id=\"tab-exact\">תמלול מדויק</button><button type=\"button\" id=\"tab-book\" class=\"on\">נוסח כתוב</button></div>");
+            sb.AppendLine("<div class=\"card\" id=\"exact\" style=\"display:none\">" + exactHtml + "</div>");
+        }
         sb.AppendLine("<div class=\"card " + cardClass + "\" id=\"content\">" + bodyHtml + "</div>");
         sb.AppendLine("<footer>הופק באמצעות Gemini. ייתכנו אי-דיוקים, ולכן כדאי לבדוק פרטים חשובים מול המקור." +
             (isSummary ? " זה סיכום של Gemini, לא ציטוט." : "") + "</footer></div>");
         if (plain != null)
         {
             // JsonSerializer escapes < > & so the text cannot break out of the script tag.
-            sb.AppendLine("<script>const PLAIN=" + JsonSerializer.Serialize(plain) + ";" + CopyScript + "</script>");
+            var tabs = tabbed ? "const EXACT=" + JsonSerializer.Serialize(exactPlain ?? "") + ";" + TabsScript : "";
+            sb.AppendLine("<script>const PLAIN=" + JsonSerializer.Serialize(plain) + ";" + tabs + CopyScript + "</script>");
         }
         sb.AppendLine("</body></html>");
         return sb.ToString();
@@ -162,7 +186,9 @@ btn.addEventListener('click',async()=>{
         var meta = r.FileName + "  ·  " + HebrewDate.Stamp(DateTime.Now, ShowHebrewDate);
         if (r.ProcessingTime is { } elapsed)
             meta += "  ·  זמן עיבוד: " + $"{(int)elapsed.TotalHours:00}:{elapsed.Minutes:00}:{elapsed.Seconds:00}";
-        return Shell(title, meta, r.BodyHtml, r.PlainText, r.Note == null ? null : E(r.Note), isSummary: r.IsSummary);
+        return Shell(title, meta, r.BodyHtml, r.PlainText, r.Note == null ? null : E(r.Note),
+            cardClass: r.Title == "טקסט בסגנון ספר" ? "book" : "", isSummary: r.IsSummary,
+            exactHtml: r.ExactBodyHtml, exactPlain: r.ExactPlainText);
     }
 
     // ------------------------------------------------------------------ live page
@@ -178,33 +204,50 @@ btn.addEventListener('click',async()=>{
     // scroll position is never touched, except to follow the end while the reader is already at the end.
     const string LiveScript = """
 (function(){
-let seq=-1,last='',done=false,fails=0,PLAIN='';
+let seq=-1,last='',done=false,fails=0,PLAIN='',EXACT='',exactLast='',canRegen=false,cur='book',tabsOn=false,timer=null;
 const $=function(id){return document.getElementById(id)};
 const content=$('content'),pending=$('pending'),note=$('note'),saved=$('saved'),btn=$('copy'),h1=$('title');
+const exactBox=$('exact'),tabs=$('tabs'),te=$('tab-exact'),tb=$('tab-book'),regen=$('regen'),sel=$('style'),rbtn=$('regenbtn'),slabel=$('stylelabel');
 function atBottom(){return window.innerHeight+window.scrollY>=document.documentElement.scrollHeight-80}
+function updateRegen(){regen.style.display=(canRegen&&cur==='book')?'flex':'none'}
+function setTab(w){
+  cur=w;exactBox.style.display=w==='exact'?'block':'none';content.style.display=w==='exact'?'none':'block';
+  te.className=w==='exact'?'on':'';tb.className=w==='exact'?'':'on';updateRegen();
+}
+te.addEventListener('click',function(){if(tabsOn)setTab('exact')});
+tb.addEventListener('click',function(){if(tabsOn)setTab('book')});
 function setHtml(html){
   if(html===last)return;
   const follow=atBottom(),y=window.scrollY;
   if(last&&html.indexOf(last)===0){content.insertAdjacentHTML('beforeend',html.slice(last.length))}
   else{content.innerHTML=html;window.scrollTo(0,y)}
   last=html;
-  if(follow)window.scrollTo(0,document.documentElement.scrollHeight);
+  if(follow&&cur==='book')window.scrollTo(0,document.documentElement.scrollHeight);
 }
 function apply(s){
   seq=s.seq;PLAIN=s.plain||'';
   if(s.title){h1.textContent=s.title;document.title=s.title}
+  if(s.exactHtml!=null){
+    if(!tabsOn){tabsOn=true;tabs.style.display='flex';content.classList.add('book');setTab('book')}
+    if(s.exactHtml!==exactLast){exactBox.innerHTML=s.exactHtml;exactLast=s.exactHtml}
+    EXACT=s.exactPlain||'';
+  }
   setHtml(s.html||'');
+  canRegen=!!s.canRegen;
+  sel.disabled=rbtn.disabled=(s.phase!=='done');
+  if(s.phase==='done'&&s.style)sel.value=s.style;
+  slabel.textContent=s.styleLabel||'';
+  updateRegen();
   pending.textContent=s.pending||'';
   pending.style.display=s.pending?'block':'none';
   pending.className='pending'+(s.phase==='error'?' err':'');
   if(s.note){note.textContent=s.note;note.style.display='block'}
   if(s.saved){saved.textContent='נשמר ב: '+s.saved;saved.style.display='block'}
-  if(s.phase==='done'||s.phase==='error'||s.phase==='cancelled'){
-    done=true;
-    fetch('ack?seq='+seq,{cache:'no-store'}).catch(function(){});
-  }
+  done=(s.phase==='done'||s.phase==='error'||s.phase==='cancelled');
+  if(done)fetch('ack?seq='+seq,{cache:'no-store'}).catch(function(){});
 }
 async function tick(){
+  timer=null;
   try{
     const r=await fetch('state?since='+seq,{cache:'no-store'});
     if(r.status===200){fails=0;apply(await r.json())}
@@ -212,17 +255,28 @@ async function tick(){
     else throw new Error('status '+r.status);
   }catch(e){
     if(++fails>=5){
-      pending.textContent='החיבור לתוכנה נסגר. מה שתומלל נשמר בקובץ.';
+      if(done){canRegen=false;updateRegen();pending.textContent='החיבור לתוכנה נסגר. אפשר להמשיך לקרוא את הדף, אך אי אפשר ליצור מחדש.'}
+      else pending.textContent='החיבור לתוכנה נסגר. מה שתומלל נשמר בקובץ.';
       pending.style.display='block';
       return;
     }
   }
-  if(!done)setTimeout(tick,1000);
+  // After the end the page keeps asking slowly while it can still create the text again: that tells the program the page is open.
+  if(!done||canRegen)timer=setTimeout(tick,done?3000:1000);
 }
+rbtn.addEventListener('click',function(){
+  if(rbtn.disabled)return;
+  rbtn.disabled=sel.disabled=true;
+  fetch('regen?style='+encodeURIComponent(sel.value),{cache:'no-store'}).then(function(r){
+    if(r.status===204){done=false;if(timer)clearTimeout(timer);tick()}
+    else{pending.textContent='לא ניתן ליצור מחדש כרגע.';pending.style.display='block';rbtn.disabled=sel.disabled=false}
+  }).catch(function(){rbtn.disabled=sel.disabled=false});
+});
 function fallback(t){const a=document.createElement('textarea');a.value=t;a.style.position='fixed';a.style.opacity='0';document.body.appendChild(a);a.select();let ok=false;try{ok=document.execCommand('copy')}catch(e){}a.remove();return ok}
 btn.addEventListener('click',async function(){
+  const text=(tabsOn&&cur==='exact')?EXACT:PLAIN;
   let ok=false;
-  try{await navigator.clipboard.writeText(PLAIN);ok=true}catch(e){ok=fallback(PLAIN)}
+  try{await navigator.clipboard.writeText(text);ok=true}catch(e){ok=fallback(text)}
   const old=btn.textContent;btn.textContent=ok?'הועתק ✓':'ההעתקה נכשלה';btn.classList.toggle('done',ok);
   setTimeout(function(){btn.textContent=old;btn.classList.remove('done')},2000);
 });
@@ -240,6 +294,9 @@ tick();
         sb.AppendLine("<header><div><h1 id=\"title\">" + E(title) + "</h1><div class=\"meta\">" + E(meta) + "</div></div>");
         sb.AppendLine("<button id=\"copy\" type=\"button\">העתק הכל</button></header>");
         sb.AppendLine("<div class=\"note\" id=\"note\"></div>");
+        sb.AppendLine("<div class=\"tabs\" id=\"tabs\" style=\"display:none\"><button type=\"button\" id=\"tab-exact\">תמלול מדויק</button><button type=\"button\" id=\"tab-book\" class=\"on\">נוסח כתוב</button></div>");
+        sb.AppendLine("<div class=\"regen\" id=\"regen\"><label for=\"style\">סגנון:</label><select id=\"style\"><option value=\"auto\">אוטומטי</option><option value=\"prose\">פרוזה רציפה</option><option value=\"dialogue\">חלוקה לדוברים</option></select><button type=\"button\" id=\"regenbtn\">צור מחדש</button><span class=\"meta\" id=\"stylelabel\"></span></div>");
+        sb.AppendLine("<div class=\"card\" id=\"exact\" style=\"display:none\"></div>");
         sb.AppendLine("<div class=\"card\" id=\"content\"></div>");
         sb.AppendLine("<div class=\"pending\" id=\"pending\" style=\"display:block\">מתמלל...</div>");
         sb.AppendLine("<div class=\"saved\" id=\"saved\"></div>");
